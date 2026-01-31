@@ -1,0 +1,294 @@
+# Azure DevOps Pipeline for PROD AKS Terraform Deployment
+# This pipeline handles Terraform plan and apply for the PROD environment
+# This pipeline requires additional security and approval controls
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - prod/terraform/**
+      - modules/aks/**
+      - pipelines/prod-pipeline.yaml
+    exclude:
+      - uat/terraform/**
+      - README.md
+      - .gitignore
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - prod/terraform/**
+      - modules/aks/**
+      - pipelines/prod-pipeline.yaml
+    exclude:
+      - uat/terraform/**
+
+variables:
+  terraformVersion: '1.6.0'
+  backendResourceGroup: '$(BACKEND_RESOURCE_GROUP)'
+  backendStorageAccount: '$(BACKEND_STORAGE_ACCOUNT)'
+  backendContainer: '$(BACKEND_CONTAINER)'
+  backendKey: 'prod/terraform.tfstate'
+  terraformDirectory: '$(System.DefaultWorkingDirectory)/prod/terraform'
+  environment: 'PROD'
+
+stages:
+  # Stage 1: Terraform Plan
+  - stage: TerraformPlan
+    displayName: 'Terraform Plan - PROD'
+    condition: succeeded()
+    jobs:
+      - job: TerraformPlanJob
+        displayName: 'Terraform Plan'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          # Step 1: Checkout code
+          - checkout: self
+            displayName: 'Checkout Repository'
+            clean: true
+
+          # Step 2: Install Terraform
+          - task: TerraformInstaller@0
+            displayName: 'Install Terraform $(terraformVersion)'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          # Step 3: Initialize Terraform with backend
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: $(terraformDirectory)
+              backendServiceArm: '$(AZURE_SERVICE_CONNECTION)'
+              backendAzureRmResourceGroupName: $(backendResourceGroup)
+              backendAzureRmStorageAccountName: $(backendStorageAccount)
+              backendAzureRmContainerName: $(backendContainer)
+              backendAzureRmKey: $(backendKey)
+
+          # Step 4: Validate Terraform configuration
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Validate'
+            inputs:
+              provider: 'azurerm'
+              command: 'validate'
+              workingDirectory: $(terraformDirectory)
+
+          # Step 5: Format check
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Format Check'
+            inputs:
+              provider: 'azurerm'
+              command: 'custom'
+              customCommand: 'fmt'
+              customCommandArguments: '-check -recursive'
+              workingDirectory: '$(System.DefaultWorkingDirectory)'
+            continueOnError: true
+
+          # Step 6: Terraform Plan
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Plan'
+            inputs:
+              provider: 'azurerm'
+              command: 'plan'
+              workingDirectory: $(terraformDirectory)
+              environmentServiceNameAzureRM: '$(AZURE_SERVICE_CONNECTION)'
+              commandOptions: '-out=tfplan -var-file=terraform.tfvars'
+
+          # Step 7: Publish plan artifact
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Terraform Plan'
+            inputs:
+              pathToPublish: '$(terraformDirectory)'
+              artifactName: 'terraform-plan-prod'
+              publishLocation: 'Container'
+
+          # Step 8: Publish Terraform files for review
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Terraform Files'
+            inputs:
+              pathToPublish: '$(System.DefaultWorkingDirectory)/prod/terraform'
+              artifactName: 'terraform-files-prod'
+              publishLocation: 'Container'
+
+  # Stage 2: Security Scan (Optional but recommended)
+  - stage: SecurityScan
+    displayName: 'Security & Compliance Scan - PROD'
+    dependsOn: TerraformPlan
+    condition: succeeded()
+    jobs:
+      - job: TFSecScan
+        displayName: 'Terraform Security Scan'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+            displayName: 'Checkout Repository'
+
+          # Install tfsec for security scanning
+          - bash: |
+              wget https://github.com/aquasecurity/tfsec/releases/download/v1.28.4/tfsec-linux-amd64 -O tfsec
+              chmod +x tfsec
+              ./tfsec $(System.DefaultWorkingDirectory)/prod/terraform --format sarif --out tfsec-results.sarif || true
+            displayName: 'Run TFSec Security Scan'
+            continueOnError: true
+
+          # Publish security scan results
+          - task: PublishSecurityAnalysisLogs@3
+            displayName: 'Publish Security Scan Results'
+            inputs:
+              ArtifactType: 'CodeAnalysisLogs'
+              ArtifactName: 'CodeAnalysisLogs'
+              PublishCodeAnalysisResultsAsComment: false
+            continueOnError: true
+
+  # Stage 3: Multi-Level Approvals
+  - stage: SecurityApproval
+    displayName: 'Security Team Approval'
+    dependsOn: SecurityScan
+    condition: succeeded()
+    jobs:
+      - job: SecurityReview
+        displayName: 'Security Review Approval'
+        pool: server
+        timeoutInMinutes: 43200
+        steps:
+          - task: ManualValidation@0
+            timeoutInMinutes: 43200
+            inputs:
+              notifyUsers: '$(SECURITY_TEAM)'
+              instructions: 'Security team please review the Terraform plan and security scan results'
+              onTimeout: 'reject'
+
+  - stage: PlatformApproval
+    displayName: 'Platform Engineering Approval'
+    dependsOn: SecurityApproval
+    condition: succeeded()
+    jobs:
+      - job: PlatformReview
+        displayName: 'Platform Engineering Review'
+        pool: server
+        timeoutInMinutes: 43200
+        steps:
+          - task: ManualValidation@0
+            timeoutInMinutes: 43200
+            inputs:
+              notifyUsers: '$(PLATFORM_ENGINEERS)'
+              instructions: 'Platform engineering team please review and approve the PROD deployment'
+              onTimeout: 'reject'
+
+  # Stage 4: Terraform Apply
+  - stage: TerraformApply
+    displayName: 'Terraform Apply - PROD'
+    dependsOn: PlatformApproval
+    condition: succeeded()
+    jobs:
+      - job: TerraformApplyJob
+        displayName: 'Terraform Apply'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          # Step 1: Checkout code
+          - checkout: self
+            displayName: 'Checkout Repository'
+            clean: true
+
+          # Step 2: Install Terraform
+          - task: TerraformInstaller@0
+            displayName: 'Install Terraform $(terraformVersion)'
+            inputs:
+              terraformVersion: $(terraformVersion)
+
+          # Step 3: Download plan artifact
+          - task: DownloadBuildArtifacts@0
+            displayName: 'Download Terraform Plan'
+            inputs:
+              buildType: 'current'
+              downloadType: 'single'
+              artifactName: 'terraform-plan-prod'
+              downloadPath: '$(System.DefaultWorkingDirectory)'
+
+          # Step 4: Initialize Terraform
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: $(terraformDirectory)
+              backendServiceArm: '$(AZURE_SERVICE_CONNECTION)'
+              backendAzureRmResourceGroupName: $(backendResourceGroup)
+              backendAzureRmStorageAccountName: $(backendStorageAccount)
+              backendAzureRmContainerName: $(backendContainer)
+              backendAzureRmKey: $(backendKey)
+
+          # Step 5: Apply Terraform
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Apply'
+            inputs:
+              provider: 'azurerm'
+              command: 'apply'
+              workingDirectory: $(terraformDirectory)
+              environmentServiceNameAzureRM: '$(AZURE_SERVICE_CONNECTION)'
+              commandOptions: '-auto-approve -var-file=terraform.tfvars'
+
+          # Step 6: Capture Outputs
+          - script: |
+              cd $(terraformDirectory)
+              echo "##[group]Terraform Outputs"
+              terraform output
+              echo "##[endgroup]"
+            displayName: 'Display Terraform Outputs'
+            continueOnError: true
+
+  # Stage 5: Post-Deployment Validation
+  - stage: PostDeploymentValidation
+    displayName: 'Post-Deployment Validation - PROD'
+    dependsOn: TerraformApply
+    condition: succeeded()
+    jobs:
+      - job: ValidationJob
+        displayName: 'Validate AKS Cluster'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          # Step 1: Get AKS credentials
+          - task: AzureCLI@2
+            displayName: 'Get AKS Cluster Credentials'
+            inputs:
+              azureSubscription: '$(AZURE_SERVICE_CONNECTION)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                RESOURCE_GROUP=$(terraform -chdir=$(terraformDirectory) output -raw resource_group_name)
+                CLUSTER_NAME=$(terraform -chdir=$(terraformDirectory) output -raw aks_cluster_name)
+                az aks get-credentials --resource-group $RESOURCE_GROUP --name $CLUSTER_NAME --overwrite-existing
+                echo "##[group]Kubectl Cluster Info"
+                kubectl cluster-info
+                echo "##[endgroup]"
+                echo "##[group]Kubectl Nodes"
+                kubectl get nodes
+                echo "##[endgroup]"
+            continueOnError: true
+
+          # Step 2: Validate cluster health
+          - script: |
+              echo "##[group]Checking Cluster Status"
+              kubectl get nodes
+              kubectl get pods --all-namespaces
+              echo "##[endgroup]"
+            displayName: 'Check Cluster Health'
+            continueOnError: true
+
+          # Step 3: Run connectivity tests
+          - script: |
+              echo "##[group]Running Connectivity Tests"
+              kubectl run test-pod --image=nginx --restart=Never --rm -it -- bash -c "curl -s https://www.google.com | head -1"
+              echo "##[endgroup]"
+            displayName: 'Test Cluster Connectivity'
+            continueOnError: true
